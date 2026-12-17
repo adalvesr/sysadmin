@@ -1,10 +1,14 @@
-# Sequential Content View publication
+# Foreman Content View toolkit
 
-This script targets Foreman 3.13 / Katello 4.15 and uses the `hammer`
-configuration already present on the Foreman server. It requires no external
+These scripts target Foreman 3.13 / Katello 4.15 and use the `hammer`
+configuration already present on the Foreman server. They require no external
 Python packages.
 
-## Behavior
+## Sequential Content View publication
+
+`publish_content_views.py` publishes and promotes selected Content Views.
+
+### Behavior
 
 - Discovers Content Views and component relationships directly from Katello.
   No Content View or composite names are embedded in the script.
@@ -39,7 +43,7 @@ Python packages.
 - Stops at the first error. Katello does not roll back operations that already
   completed successfully.
 
-## Requirements
+### Requirements
 
 - `hammer` and `hammer-cli-katello` versions compatible with Foreman/Katello.
 - Working Hammer authentication, such as an existing
@@ -50,7 +54,7 @@ Python packages.
   the command line. The script does not use `--force` to bypass lifecycle or
   Katello safety checks.
 
-## Usage
+### Usage
 
 Make the script executable:
 
@@ -153,9 +157,104 @@ manage that concurrency elsewhere; it is not recommended for this workflow.
 The optional `--page-size` value must be a positive integer and defaults to
 `100`; the script never passes the unsupported `--per-page all` value.
 
-## Operational safety
+### Operational safety
 
 Always begin with `--dry-run`. The plan shows the final ordering and all
 discovered dependencies. Publication and promotion are not transactional. If a
 later step fails, fix the underlying problem before running the script again to
 avoid creating unnecessary extra versions.
+
+## Old Content View version cleanup
+
+`cleanup_content_view_versions.py` removes old versions of explicitly selected
+Content Views. Keep it alongside `publish_content_views.py`, whose Hammer
+transport and input helpers it reuses. Cleanup is currently a standalone command;
+publication does not invoke it.
+
+### Retention and deletion order
+
+- Keeps the **latest two versions per Content View OR any version published
+  within the last 120 days**. Both protections apply together: a version is
+  eligible only when it is outside the latest two AND older than 120 days.
+  Versions exactly at the age cutoff are retained. Version ordering is numeric,
+  including minor versions such as `10.2` and `10.10`.
+- Always keeps versions currently promoted to **any** lifecycle environment
+  other than Library, regardless of age or version count. Library is the
+  publication environment, not a promotion target.
+- Keeps versions referenced by any retained composite version, including
+  composites outside the requested selection. Historical component relationships
+  are discovered using Katello's
+  [composite version filter](https://apidocs.theforeman.org/katello/4.15/apidoc/v2/content_view_versions/index.html),
+  rather than inferred from the current composite configuration.
+- Keeps versions currently configured as composite components, including pinned
+  versions that have not yet appeared in a published composite.
+- Deletes eligible composite versions before their dependent component versions.
+  Each deletion runs synchronously; a failure stops the run before further
+  deletions. Retained versions can therefore exceed the configured minimum.
+- Rechecks lifecycle environments immediately before each deletion. If a version
+  has since been promoted, skips it and protects its components for the rest of
+  the run. Katello's deletion checks handle references added after discovery;
+  the script does not force deletion or remove environments.
+- Keeps versions whose publication date is unavailable. Missing or malformed
+  environment information stops cleanup instead of assuming a version is safe.
+
+### Usage
+
+Preview specific Content Views first:
+
+```bash
+python3 cleanup_content_view_versions.py \
+  --organization "My Organization" \
+  --dry-run \
+  RHEL9 BaseRHEL9 EPEL_RHEL9
+```
+
+Remove `--dry-run` to delete the eligible versions. Names can also be
+comma-separated or supplied with `--from-file content-views.txt`, using the same
+file format as the publisher. Only named views are cleaned; their dependencies
+and dependents are inspected for protection but are not automatically selected
+for deletion. Include both composites and single views to clean both in one run.
+
+Preview all Content Views in an organization:
+
+```bash
+python3 cleanup_content_view_versions.py \
+  --organization "My Organization" \
+  --all \
+  --dry-run
+```
+
+Change retention to keep at least four versions and anything published in the
+last 180 days:
+
+```bash
+python3 cleanup_content_view_versions.py \
+  --organization "My Organization" \
+  --keep-last 4 \
+  --keep-days 180 \
+  --dry-run \
+  RHEL9 BaseRHEL9
+```
+
+`--keep-last`, `--keep-days`, and `--page-size` require positive integers.
+`--all` cannot be combined with names or `--from-file`. `--hammer`, `--verbose`,
+and numeric pagination work as in the publisher. Every plan lists the versions
+to delete in execution order and the reasons for retaining other selected
+versions. The default organization Content View is excluded from discovery.
+
+The Hammer account needs permission to read all Content Views, their versions,
+and composite relationships in the organization, and to delete selected Content
+View versions. Review a dry run on the target server before executing cleanup.
+Completed deletions are permanent and are not rolled back after a later failure.
+
+## Tests
+
+Run the local tests without a Foreman connection:
+
+```bash
+python3 -m unittest discover -s foreman-toolkit/tests -v
+```
+
+Run this command from the repository root. Tests cover publication behavior,
+cleanup retention, dependency protection and ordering, Hammer response parsing,
+dry runs, and deletion failures. Live Foreman/Hammer validation is separate.
