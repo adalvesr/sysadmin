@@ -193,6 +193,19 @@ class HammerContractTests(unittest.TestCase):
         self.assertIsNone(versions[2].published_at)
         self.assertEqual(self.hammer.json.call_args.args[-4:], ("--page", "2", "--per-page", "2"))
 
+    def test_numbered_versions_collection_provides_publication_dates(self):
+        self.hammer.json = Mock(return_value=[
+            {"Id": 1, "Version": "1.0", "Lifecycle Environments": []},
+        ])
+        versions = self.hammer.cleanup_versions(SINGLE, {"Versions": {
+            "1": {"Id": 1, "Version": "1.0", "Published": "2026-01-01 12:00:00 UTC"},
+        }})
+        self.assertEqual(versions[0].published_at, datetime(2026, 1, 1, 12, tzinfo=timezone.utc))
+
+    def test_empty_numbered_versions_collection_is_supported(self):
+        self.hammer.json = Mock(return_value=[])
+        self.assertEqual(self.hammer.cleanup_versions(SINGLE, {"Versions": {}}), [])
+
     def test_historical_components_use_composite_version_filter_and_pagination(self):
         self.hammer.json = Mock(side_effect=[[{"Id": 1}, {"Id": 2}], [{"Id": 3}]])
         self.assertEqual(self.hammer.published_components(101), frozenset({1, 2, 3}))
@@ -208,6 +221,18 @@ class HammerContractTests(unittest.TestCase):
         })
         self.assertEqual(self.hammer.version_environments(version(1, "1.0")), {"Library", "QA"})
 
+    def test_version_info_numbered_environments_detects_promotion(self):
+        self.hammer.json = Mock(return_value={
+            "Id": 1, "Version": "1.0", "Content View ID": 1,
+            "Lifecycle Environments": {
+                "1": {"Id": 1, "Name": "Library"}, "2": {"Id": 2, "Name": "QA"},
+            },
+        })
+        self.assertEqual(self.hammer.version_environments(version(1, "1.0")), {"Library", "QA"})
+
+    def test_empty_numbered_environments_collection_is_supported(self):
+        self.assertEqual(module._environments({"Lifecycle Environments": {}}), frozenset())
+
     def test_unexpected_identity_aborts_recheck(self):
         self.hammer.json = Mock(return_value={
             "Id": 1, "Version": "1.0", "Content View ID": 999, "Lifecycle Environments": [],
@@ -217,9 +242,21 @@ class HammerContractTests(unittest.TestCase):
 
     def test_missing_or_malformed_environments_fail_closed(self):
         for row in ({}, {"Lifecycle Environments": None}, {"Lifecycle Environments": "Prod"},
-                    {"Lifecycle Environments": [{}]}, {"Lifecycle Environments": [""]}):
+                    {"Lifecycle Environments": [{}]}, {"Lifecycle Environments": [""]},
+                    {"Lifecycle Environments": {"1": {}}},
+                    {"Lifecycle Environments": {"Name": "Prod"}},
+                    {"Lifecycle Environments": {"1": "Prod"}}):
             with self.subTest(row=row), self.assertRaises(module.PublishError):
                 module._environments(row)
+
+    def test_malformed_nested_collections_include_context_in_error(self):
+        self.hammer.json = Mock(return_value=[])
+        for value in (None, {"Name": "wrong shape"}, {"1": "wrong shape"},
+                      {"2": {"Id": 1}}, {"01": {"Id": 1}}):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                module.PublishError, "Versions.*Base"
+            ):
+                self.hammer.cleanup_versions(SINGLE, {"Versions": value})
 
     def test_malformed_ids_and_version_numbers_are_rejected(self):
         for value in ("1 (latest)", True, -1, 0, None):
@@ -304,6 +341,14 @@ class DiscoveryAndCliTests(unittest.TestCase):
         self.assertEqual(data.configured_versions, {1})
         self.assertEqual(self.hammer.published_components.call_count, 6)
 
+    def test_numbered_components_collection_protects_configured_versions(self):
+        self.hammer.content_view_info.side_effect = None
+        self.hammer.content_view_info.return_value = {
+            "Components": {"1": {"Id": 101}, "2": {"Id": 102}},
+        }
+        data = module.discover_inventory(self.hammer, [COMPOSITE], {10})
+        self.assertEqual(data.configured_versions, {101, 102})
+
     def test_composite_without_published_component_is_supported(self):
         self.hammer.content_view_info.side_effect = None
         self.hammer.content_view_info.return_value = {
@@ -360,9 +405,12 @@ class DiscoveryAndCliTests(unittest.TestCase):
 
 class CommandIntegrationTests(unittest.TestCase):
     def test_cli_with_real_hammer_transport_parsing_and_dependency_discovery(self):
-        for dry_run in (True, False):
-            with self.subTest(dry_run=dry_run):
+        for dry_run, numbered in ((True, False), (False, False), (True, True), (False, True)):
+            with self.subTest(dry_run=dry_run, numbered=numbered):
                 deleted = []
+
+                def collection(rows):
+                    return {str(index): row for index, row in enumerate(rows, start=1)} if numbered else rows
 
                 def fake_hammer(command, **kwargs):
                     json_output = command[1:3] == ["--output", "json"]
@@ -372,10 +420,12 @@ class CommandIntegrationTests(unittest.TestCase):
                                     "Composite": view.composite} for view in (SINGLE, COMPOSITE)]
                     elif arguments[:2] == ["content-view", "info"]:
                         view_id = int(arguments[arguments.index("--id") + 1])
-                        payload = {"Id": view_id, "Versions": [
+                        payload = {"Id": view_id, "Versions": collection([
                             {"Id": view_id * 100 + offset, "Version": f"{offset}.0",
                              "Published": "2026-01-01 12:00:00 UTC"} for offset in (1, 2, 3)
-                        ]}
+                        ])}
+                        if view_id == COMPOSITE.id:
+                            payload["Components"] = collection([{"Id": 103}])
                     elif arguments[:3] == ["content-view", "version", "list"]:
                         if "--composite-version-id" in arguments:
                             parent = int(arguments[arguments.index("--composite-version-id") + 1])
@@ -389,7 +439,7 @@ class CommandIntegrationTests(unittest.TestCase):
                         version_id = int(arguments[arguments.index("--id") + 1])
                         payload = {"Id": version_id, "Version": "1.0",
                                    "Content View ID": version_id // 100,
-                                   "Lifecycle Environments": []}
+                                   "Lifecycle Environments": collection([])}
                     elif arguments[:3] == ["content-view", "version", "delete"]:
                         deleted.append(int(arguments[arguments.index("--id") + 1]))
                         return Mock(returncode=0, stdout="Task completed", stderr="")

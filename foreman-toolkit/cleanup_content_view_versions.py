@@ -77,8 +77,31 @@ def _boolean(value: Any) -> bool:
     raise PublishError(f"Invalid Hammer boolean: {value!r}")
 
 
+def _collection_rows(payload: Any, context: str) -> list[dict[str, Any]]:
+    # Hammer's JSON adapter numbers nested Fields::Collection entries by
+    # default: {"1": {...}, "2": {...}}. An empty collection becomes {}.
+    # Only accept complete, sequential numbering; arbitrary objects must not
+    # silently turn into empty dependency or promotion inventories.
+    if isinstance(payload, dict) and set(payload) == {
+        str(index) for index in range(1, len(payload) + 1)
+    }:
+        payload = [payload[str(index)] for index in range(1, len(payload) + 1)]
+    try:
+        return _rows(payload)
+    except PublishError as error:
+        shape = type(payload).__name__
+        if isinstance(payload, dict):
+            shape += " with keys: " + ", ".join(map(str, payload))
+        raise PublishError(
+            f"Unexpected JSON collection for {context}: expected an array of objects "
+            f"or a numbered object; received {shape}"
+        ) from error
+
+
 def _environments(row: dict[str, Any]) -> frozenset[str]:
     value = _field(row, "Lifecycle Environments", "Environments")
+    if isinstance(value, dict):
+        value = _collection_rows(value, "Lifecycle Environments")
     # Never interpret a missing/null/unknown environment field as unpromoted.
     if not isinstance(value, list):
         raise PublishError("Expected a JSON list of Lifecycle Environments from Hammer")
@@ -120,7 +143,9 @@ class CleanupHammer(Hammer):
         # release. Content View info includes them in its Versions collection.
         dates = {
             _id(_field(row, "Id")): _parse_datetime(_optional_field(row, "Published"))
-            for row in _rows(_field(info, "Versions"))
+            for row in _collection_rows(
+                _field(info, "Versions"), f"Versions of Content View {view.name!r}"
+            )
         }
         rows = self.paginated_json(
             "content-view", "version", "list", "--content-view-id", str(view.id),
@@ -186,7 +211,9 @@ def discover_inventory(
             # Hammer hides the Components collection when it is empty. Its Id
             # is the component VERSION ID, unlike component list's relation ID.
             rows = _optional_field(info, "Components")
-            for row in _rows(rows if rows is not None else []):
+            for row in _collection_rows(
+                rows if rows is not None else [], f"Components of Content View {view.name!r}"
+            ):
                 version_id = _field(row, "Id")
                 if version_id is not None:
                     inventory.configured_versions.add(_id(version_id))

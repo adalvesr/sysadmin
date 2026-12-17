@@ -241,6 +241,8 @@ python3 cleanup_content_view_versions.py \
 and numeric pagination work as in the publisher. Every plan lists the versions
 to delete in execution order and the reasons for retaining other selected
 versions. The default organization Content View is excluded from discovery.
+Nested Hammer info collections accept both JSON arrays and numbered JSON objects
+such as `{"1": {...}, "2": {...}}`, including empty numbered collections (`{}`).
 
 The Hammer account needs permission to read all Content Views, their versions,
 and composite relationships in the organization, and to delete selected Content
